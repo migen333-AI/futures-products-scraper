@@ -201,7 +201,8 @@ def scrape_ice(session: requests.Session) -> list[dict]:
                 )
             log(f"ICE {category}: page {page}/{max_page}")
             page += 1
-            time.sleep(1.0)
+            # ICE throttles bursty pagination (~30 req/min); pace requests.
+            time.sleep(15 if page % 10 == 1 else 2.0)
     return rows
 
 
