@@ -1,0 +1,1 @@
+{"status":"fail","code":"EINVALDATA","more":"https://microlink.io/einvaldata","message":"The request has been not processed. See the errors above to know why.","data":{"data":"EINVALDATA, The `data.t` has an invalid value (\"table\"). rule must be an object (or array of objects) with extraction options."}}
