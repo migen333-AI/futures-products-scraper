@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.html
+*.json
+*.out
+cme_jina.txt
+jina*.txt
+tmp.out
+proxies.txt
+ice_codes.csv
+ice_vendor_codes.xlsx

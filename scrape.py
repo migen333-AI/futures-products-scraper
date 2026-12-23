@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import os
 import re
 import sqlite3
@@ -26,6 +27,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/125.0 Safari/537.36"
 )
 CME_API = "https://www.cmegroup.com/CmeWS/mvc/ProductSlate/V2/List"
+JINA_PREFIX = "https://r.jina.ai/"
 CME_GROUPS = {"Metals": 8, "Agriculture": 2, "Energy": 7}
 ICE_CATEGORIES = ["Metals", "Agriculture", "Energy"]
 
@@ -41,7 +43,10 @@ ICE_EXCHANGES = {
     "IFED": "ICE Futures U.S. Energy Division",
     "IFAD": "ICE Futures Abu Dhabi",
     "IFSG": "ICE Futures Singapore",
+    "IFLX": "ICE Futures Europe",
     "ENDX": "ICE Endex",
+    "NDEX": "ICE Endex",
+    "NDXS": "ICE Endex Spot",
 }
 
 
@@ -53,24 +58,54 @@ def strip_tags(s: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", s)).strip()
 
 
-def scrape_cme(session: requests.Session, page_size: int = 500) -> list[dict]:
+def _cme_fetch(session: requests.Session, params: dict, via_jina: bool) -> requests.Response:
+    if via_jina:
+        url = JINA_PREFIX + CME_API + "?" + "&".join(f"{k}={v}" for k, v in params.items())
+        return session.get(
+            url,
+            headers={"x-return-format": "html", "Accept": "text/html"},
+            timeout=120,
+        )
+    return session.get(CME_API, params=params, timeout=90)
+
+
+def _cme_json(resp: requests.Response) -> dict:
+    text = resp.text
+    if text.lstrip().startswith("{"):
+        return resp.json()
+    m = re.search(r"<pre[^>]*>(.*?)</pre>", text, re.S)
+    if not m:
+        raise RuntimeError(f"CME: unexpected response: {text[:200]}")
+    return json.loads(html.unescape(m.group(1)))
+
+
+def scrape_cme(
+    session: requests.Session, page_size: int = 1000, via_jina: bool = False
+) -> list[dict]:
     rows: list[dict] = []
     for category, group_id in CME_GROUPS.items():
         page = 1
         while True:
             params = {
                 "sortAsc": "true",
-                "page": page,
+                "pageNumber": page,
                 "pageSize": page_size,
                 "sortField": "activationDate",
                 "group": group_id,
             }
-            r = session.get(CME_API, params=params, timeout=90)
+            if not via_jina:
+                r = _cme_fetch(session, params, False)
+                if r.status_code in (401, 403):
+                    log("CME direct access blocked, switching to r.jina.ai reader")
+                    via_jina = True
+                    r = _cme_fetch(session, params, True)
+            else:
+                r = _cme_fetch(session, params, True)
             if r.status_code != 200:
                 raise RuntimeError(
                     f"CME API {r.status_code} for group={group_id} page={page}: {r.text[:200]}"
                 )
-            data = r.json()
+            data = _cme_json(r)
             products = data.get("products", [])
             props = data.get("props", {})
             for p in products:
@@ -101,8 +136,8 @@ def scrape_cme(session: requests.Session, page_size: int = 500) -> list[dict]:
             if page >= total_pages or not products:
                 break
             page += 1
-            time.sleep(0.4)
-        time.sleep(0.5)
+            time.sleep(2 if via_jina else 0.4)
+        time.sleep(2 if via_jina else 0.5)
     return rows
 
 
@@ -116,6 +151,13 @@ def scrape_ice(session: requests.Session) -> list[dict]:
             if page > 1:
                 url += f"?pageNumber={page}"
             r = session.get(url, timeout=60)
+            for attempt in range(5):
+                if r.status_code != 429:
+                    break
+                wait = min(int(r.headers.get("Retry-After") or 15), 30)
+                log(f"ICE 429 on {url}, waiting {wait}s (attempt {attempt + 1}/5)")
+                time.sleep(wait)
+                r = session.get(url, timeout=60)
             if r.status_code != 200:
                 raise RuntimeError(f"ICE {r.status_code} for {url}: {r.text[:200]}")
             body = r.text
@@ -131,6 +173,18 @@ def scrape_ice(session: requests.Session) -> list[dict]:
                     continue
                 desc = strip_tags(tds[2])
                 ticker = strip_tags(tds[0])
+                product_url = "https://www.ice.com" + m.group(1)
+                if not ticker:
+                    # ICE spread products have no exchange ticker; use the clearing alias.
+                    try:
+                        detail = session.get(product_url, timeout=30).text
+                        alias = re.search(
+                            r'"clearingCode":\{[^}]*"clearedAlias":"([^"]+)"', detail
+                        )
+                        if alias:
+                            ticker = alias.group(1).strip()
+                    except requests.RequestException:
+                        pass
                 rows.append(
                     {
                         "category": category,
@@ -141,13 +195,13 @@ def scrape_ice(session: requests.Session) -> list[dict]:
                         "product_type": (
                             "Option" if "option" in desc.lower() else "Future"
                         ),
-                        "url": "https://www.ice.com" + m.group(1),
+                        "url": product_url,
                         "source": "ICE",
                     }
                 )
             log(f"ICE {category}: page {page}/{max_page}")
             page += 1
-            time.sleep(0.3)
+            time.sleep(1.0)
     return rows
 
 
@@ -269,6 +323,7 @@ def main() -> None:
     ap.add_argument("--db", default="futures_products.db")
     ap.add_argument("--cme-only", action="store_true")
     ap.add_argument("--ice-only", action="store_true")
+    ap.add_argument("--cme-via-jina", action="store_true")
     ap.add_argument(
         "--cme-proxy",
         default=os.environ.get("CME_PROXY", ""),
@@ -287,7 +342,7 @@ def main() -> None:
     cme_rows: list[dict] = []
     ice_rows: list[dict] = []
     if not args.ice_only:
-        cme_rows = scrape_cme(cme_session)
+        cme_rows = scrape_cme(cme_session, via_jina=args.cme_via_jina)
     if not args.cme_only:
         ice_rows = scrape_ice(session)
 
